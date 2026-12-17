@@ -6,7 +6,12 @@ come. The Job's own conditions say when it is done.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
+
+from madengine.deployment import kubernetes as k8s_deployment
+from madengine.deployment.base import DeploymentStatus
 from madengine.deployment.kubernetes import job_finished_failed, job_finished_successfully
 
 
@@ -41,3 +46,51 @@ def test_collector_pod_names_are_valid_and_distinct():
         assert re.match(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", n) and len(n) <= 63, n
     assert a != b
     assert collector_pod_name("madengine-m") == collector_pod_name("madengine-m")
+
+
+@pytest.mark.parametrize(
+    "polls",
+    [
+        # One new line per poll.
+        ["l0\n", "l0\nl1\n", "l0\nl1\nl2\n", "l0\nl1\nl2\n"],
+        # More than 100 lines are there before the first poll.
+        ["".join(f"l{i}\n" for i in range(n)) for n in (250, 251, 260, 260)],
+        # Polls that land in the middle of a line, and no newline at the end.
+        [
+            "l0\nl",
+            "l0\nl1\nl2 is lo",
+            "l0\nl1\nl2 is long\nl3",
+            "l0\nl1\nl2 is long\nl3",
+        ],
+    ],
+    ids=["line-per-poll", "long-backlog", "partial-lines"],
+)
+@pytest.mark.parametrize(
+    "condition, expected",
+    [("Complete", DeploymentStatus.SUCCESS), ("Failed", DeploymentStatus.FAILED)],
+)
+def test_live_logs_print_every_line_once(
+    monkeypatch, capsys, polls, condition, expected
+):
+    monkeypatch.setattr(k8s_deployment.time, "sleep", lambda _s: None)
+    logs = iter(polls)
+
+    def read_log(tail_lines=None, **_kwargs):
+        lines = next(logs).splitlines(keepends=True)
+        if tail_lines:
+            lines = lines[-tail_lines:]
+        return SimpleNamespace(data="".join(lines).encode())
+
+    deployment = object.__new__(k8s_deployment.KubernetesDeployment)
+    deployment.namespace = "default"
+    deployment.console = MagicMock()
+    deployment._print_pod_logs_on_failure = MagicMock()
+    deployment.batch_v1 = MagicMock()
+    deployment.batch_v1.read_namespaced_job_status.side_effect = [
+        _job() for _ in polls[:-1]
+    ] + [_job([condition], succeeded=2)]
+    deployment.core_v1 = MagicMock()
+    deployment.core_v1.read_namespaced_pod_log.side_effect = read_log
+
+    assert deployment._monitor_with_live_logs("job").status == expected
+    assert capsys.readouterr().out.splitlines() == polls[-1].splitlines()

@@ -754,13 +754,19 @@ class KubernetesDeployment(
                             name=pod_name,
                             namespace=self.namespace,
                             container=container_name,
-                            tail_lines=100 if log_position == 0 else None,
                             _preload_content=False,
                         ).data.decode("utf-8", errors="replace")
 
                         # Print new log lines and trigger artifact collection
                         if logs:
                             log_lines = logs.split('\n')
+                            # What follows the last newline is empty or a line still
+                            # being written, so count it only once the Job is done.
+                            if not (
+                                job_finished_failed(job)
+                                or job_finished_successfully(job)
+                            ):
+                                log_lines.pop()
                             if len(log_lines) > log_position:
                                 for line in log_lines[log_position:]:
                                     if line.strip():
