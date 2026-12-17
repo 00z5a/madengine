@@ -6,12 +6,16 @@ the workload itself may change directory before it starts GPU work.
 Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
 """
 
+import ctypes
+import importlib.util
 import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -457,3 +461,43 @@ class TestTracelensCurlInstall:
         assert res.returncode == 0, res.stderr
         assert "curl unavailable" in res.stderr
         assert "already installed" in res.stdout
+
+
+def test_rocm_smi_vram_is_used_over_total(monkeypatch):
+    """Memory that is allocated but idle still counts as used VRAM."""
+
+    class Bindings:
+        def rsmi_init(self, _flags):
+            return 0
+
+        def rsmi_dev_memory_busy_percent_get(self, _device, out):
+            out._obj.value = 0
+            return 0
+
+        def rsmi_dev_memory_usage_get(self, _device, mem_type, out):
+            out._obj.value = [96 << 30, 1, 1][mem_type]
+            return 0
+
+        def rsmi_dev_memory_total_get(self, _device, mem_type, out):
+            out._obj.value = [128 << 30, 1, 1][mem_type]
+            return 0
+
+    rocm_smi = ModuleType("rocm_smi")
+    rocm_smi.driverInitialized = lambda: True
+    rocm_smi.rsmi_ret_ok = lambda ret, *_args, **_kwargs: ret == 0
+    bindings = ModuleType("rsmiBindings")
+    bindings.initRsmiBindings = lambda silent: Bindings()
+    bindings.memory_type_l = ["VRAM", "VIS_VRAM", "GTT"]
+    for name in ("c_uint32", "c_uint64", "c_float", "byref"):
+        setattr(bindings, name, getattr(ctypes, name))
+    monkeypatch.setitem(sys.modules, "rocm_smi", rocm_smi)
+    monkeypatch.setitem(sys.modules, "rsmiBindings", bindings)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    spec = importlib.util.spec_from_file_location(
+        "rocm_smi_utils_under_test", TOOLS / "rocm_smi_utils.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.ProfUtils("vram").get_mem_info(0) == 75.0
