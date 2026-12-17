@@ -88,10 +88,16 @@ class ProfUtils:
             Memory usage percentage as float.
         """
         if self.rocm6:
-            memoryUse = c_uint64()
-            ret = self.rocmsmi.rsmi_dev_memory_busy_percent_get(device, byref(memoryUse))
-            if rocm_smi.rsmi_ret_ok(ret, device, '% memory use'):
-                return memoryUse.value
+            vram = rsmi_memory_type_t.RSMI_MEM_TYPE_VRAM
+            memUsed = c_uint64()
+            memTotal = c_uint64()
+            ret = self.rocmsmi.rsmi_dev_memory_usage_get(device, vram, byref(memUsed))
+            if not rocm_smi.rsmi_ret_ok(ret, device, 'vram used'):
+                return None
+            ret = self.rocmsmi.rsmi_dev_memory_total_get(device, vram, byref(memTotal))
+            if not rocm_smi.rsmi_ret_ok(ret, device, 'vram total') or not memTotal.value:
+                return None
+            return round(memUsed.value / memTotal.value * 100, 2)
         else:
             (memUsed, memTotal) = rocm_smi.getMemInfo(device, "vram")
             return round(float(memUsed)/float(memTotal) * 100, 2)
